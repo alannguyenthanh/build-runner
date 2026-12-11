@@ -18,6 +18,11 @@ on:
   schedule:
     - cron: "30 19 * * *" # 02:30 giờ Việt Nam (GitHub chỉ hiểu UTC; lịch có thể trễ vài chục phút)
   workflow_dispatch:
+    inputs:
+      nhanh:
+        description: "Nhánh ERP cần kiểm (mặc định main)"
+        required: false
+        default: main
 
 permissions:
   contents: read
@@ -51,10 +56,12 @@ jobs:
         env:
           REPO: ${{ secrets.ERP_SOURCE_REPO }}
           TOKEN: ${{ secrets.ERP_SOURCE_TOKEN }}
+          NHANH: ${{ inputs.nhanh || 'main' }}
         run: |
+          [[ "$NHANH" =~ ^[A-Za-z0-9._/-]{1,80}$ ]] || { echo "::error::Tên nhánh không hợp lệ"; exit 1; }
           [ -n "$REPO" ] && [ -n "$TOKEN" ] || { echo "::error::Thiếu secret ERP_SOURCE_REPO / ERP_SOURCE_TOKEN"; exit 1; }
           # 101 commit: bước quét bí mật quét 100 commit gần nhất.
-          if ! git clone --quiet --depth 101 --branch main "https://x-access-token:${TOKEN}@github.com/${REPO}.git" erp >/dev/null 2>&1; then
+          if ! git clone --quiet --depth 101 --branch "$NHANH" "https://x-access-token:${TOKEN}@github.com/${REPO}.git" erp >/dev/null 2>&1; then
             echo "::error::Không tải được mã ERP (khoá hết hạn hoặc sai quyền)"; exit 1
           fi
           git -C erp remote set-url origin "https://github.com/${REPO}.git"
