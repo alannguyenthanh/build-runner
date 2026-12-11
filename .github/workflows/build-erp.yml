@@ -11,6 +11,7 @@ run-name: build-erp ${{ inputs.nhan }}
 # ⚠️ REPO NÀY CÔNG KHAI: log và tệp đính kèm ai cũng xem/tải được.
 #   - Bản build có khoá mã hoá server action (từ env.build) nằm trong .next ⇒ mọi tệp đính kèm đều MÃ HOÁ age.
 #     erp-ban + erp-node-modules: chỉ khoá NUC giải được. erp-build-log: khoá NUC + khoá Mac.
+#   - Build ở /srv/shinbaby-erp/dung (giống NUC), tar từ đó: NUC giải nén vào đúng chỗ đó rồi mv sang releases/<sha>.
 #   - Không dùng actions/checkout (in tiêu đề commit ra log). Đầu ra npm/next build ghi vào tệp, không in ra log.
 #
 # Secrets: ERP_SOURCE_REPO, ERP_SOURCE_TOKEN (chỉ đọc repo ERP), ERP_ENV_BUILD (nguyên văn env.build của NUC).
@@ -71,7 +72,9 @@ jobs:
           TOKEN: ${{ secrets.ERP_SOURCE_TOKEN }}
           SHA: ${{ inputs.sha }}
         run: |
-          W="$RUNNER_TEMP/erp"; mkdir -p "$W"; cd "$W"
+          # ⚠️ Build ĐÚNG đường dẫn NUC build: mã server action băm theo đường dẫn tuyệt đối, .next còn ghi đường dẫn.
+          # Build chỗ khác ⇒ tab mở từ trước deploy báo "Failed to find Server Action". NUC giải nén về đúng chỗ này.
+          W=/srv/shinbaby-erp/dung; sudo install -d -o "$(id -un)" -g "$(id -gn)" -m 755 "$W"; cd "$W"
           git init -q . && git remote add origin "https://x-access-token:${TOKEN}@github.com/${REPO}.git"
           git fetch -q --depth 300 origin main >/dev/null 2>&1 || { echo "::error::Không tải được mã ERP (khoá hết hạn hoặc sai quyền)"; exit 1; }
           git merge-base --is-ancestor "$SHA" FETCH_HEAD 2>/dev/null || { echo "::error::Commit không nằm trong 300 commit gần nhất của main — không build"; exit 1; }
@@ -85,7 +88,7 @@ jobs:
           ENV_BUILD: ${{ secrets.ERP_ENV_BUILD }}
           SHA: ${{ inputs.sha }}
         run: |
-          W="$RUNNER_TEMP/erp"; LOG="$RUNNER_TEMP/build.log"; cd "$W"; : > "$LOG"
+          W=/srv/shinbaby-erp/dung; LOG="$RUNNER_TEMP/build.log"; cd "$W"; : > "$LOG"
           ( umask 077; printf '%s\n' "$ENV_BUILD" > .env.production.local )
           buoc() {
             local ten=$1; shift; local t0; t0=$(date +%s)
@@ -109,7 +112,7 @@ jobs:
         env:
           SHA: ${{ inputs.sha }}
         run: |
-          O="$RUNNER_TEMP/ra"; mkdir -p "$O"; W="$RUNNER_TEMP/erp"
+          O="$RUNNER_TEMP/ra"; mkdir -p "$O"; W=/srv/shinbaby-erp/dung
           rm -f "$W/.env.production.local"
           # Log luôn đóng gói (kể cả khi build lỗi) cho NUC + Mac đọc được.
           zstd -q -19 -c "$RUNNER_TEMP/build.log" | age -r "$KHOA_NUC" -r "$KHOA_MAC" > "$O/build-log.zst.age"
