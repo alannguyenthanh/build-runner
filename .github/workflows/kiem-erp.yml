@@ -63,7 +63,8 @@ jobs:
       - name: Kiểm (đầu ra vào tệp, log chỉ in số đếm)
         id: kiem
         run: |
-          set -u
+          # GitHub chạy bash -e: lệnh kiểm đỏ sẽ giết cả bước trước khi kịp ghi mã thoát. Tắt -e, tự gom mã thoát.
+          set +e -u
           L="$RUNNER_TEMP/log"; mkdir -p "$L"; cd erp
           KQ="$L/ket-qua.txt"; : > "$KQ"
           chay() { # chay <tên> <lệnh...>: ghi log vào tệp, lưu mã thoát + thời gian
@@ -127,6 +128,8 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           DO: ${{ steps.kiem.outputs.buoc_do }}
+          KIEM: ${{ steps.kiem.outcome }}
         run: |
+          [ "$KIEM" = success ] || { echo "::error::Bước Kiểm không chạy hết ($KIEM) — xem log mã hoá"; exit 1; }
           if [ -n "$DO" ]; then echo "::error::Bước đỏ: $DO (xem bảng tóm tắt; chi tiết trong log mã hoá)"; exit 1; fi
           echo "Tất cả xanh"
