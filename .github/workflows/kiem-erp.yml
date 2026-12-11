@@ -1,0 +1,132 @@
+name: kiem-erp
+
+# Kiểm mã nguồn ShinBaby ERP (repo riêng tư) mỗi đêm trên máy GitHub miễn phí của repo công khai này.
+# Thay cho "Kiểm chất lượng" chạy trên runner VPS (11/12/2026, kế hoạch huỷ VPS).
+#
+# ⚠️ REPO NÀY CÔNG KHAI: log, tóm tắt và tệp đính kèm của lượt chạy thì AI CŨNG ĐỌC ĐƯỢC.
+#   - Không dùng actions/checkout: nó in "HEAD is now at <sha> <tiêu đề commit>" ra log.
+#   - Mọi lệnh kiểm ghi đầu ra vào tệp, log chỉ in SỐ ĐẾM (số lỗi tsc, số test đỏ...).
+#   - Log đầy đủ được nén rồi mã hoá bằng age, khoá công khai bên dưới. Khoá riêng chỉ ở Mac:
+#     ~/ShinBabyDuPhong/bi-mat/kiem-erp-log.age.key
+#     Giải mã: gh run download <id> -R alannguyenthanh/build-runner -n kiem-erp-log
+#              age -d -i ~/ShinBabyDuPhong/bi-mat/kiem-erp-log.age.key kiem-erp-log.tar.gz.age | tar xz
+#   - Đừng thêm bước nào in mã nguồn, tên tệp, tên test hay nội dung lỗi ra log.
+#
+# Secrets: ERP_SOURCE_REPO (owner/tên repo ERP), ERP_SOURCE_TOKEN (khoá chỉ ĐỌC nội dung repo ERP).
+
+on:
+  schedule:
+    - cron: "30 19 * * *" # 02:30 giờ Việt Nam (GitHub chỉ hiểu UTC; lịch có thể trễ vài chục phút)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write # chỉ để bật lại chính workflow này (giữ lịch đêm, xem bước đầu)
+
+concurrency:
+  group: kiem-erp
+  cancel-in-progress: true
+
+jobs:
+  kiem:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      KHOA_CONG_KHAI: age1vpm0squyk9d8pmg569vw7zu4a7ghd7shjvv6q286850e4ww7j42szhjkq8
+      TZ: Asia/Ho_Chi_Minh # runner VPS cũ chạy giờ VN; test ngày giờ phải chạy cùng múi
+    steps:
+      - name: Giữ lịch đêm
+        # GitHub tự tắt lịch của repo công khai sau 60 ngày không có hoạt động. Mỗi lượt tự bật lại chính nó.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsS -o /dev/null -X PUT -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "${{ github.api_url }}/repos/${{ github.repository }}/actions/workflows/kiem-erp.yml/enable" || echo "không bật lại được lịch (bỏ qua)"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Lấy mã ERP (im lặng)
+        env:
+          REPO: ${{ secrets.ERP_SOURCE_REPO }}
+          TOKEN: ${{ secrets.ERP_SOURCE_TOKEN }}
+        run: |
+          [ -n "$REPO" ] && [ -n "$TOKEN" ] || { echo "::error::Thiếu secret ERP_SOURCE_REPO / ERP_SOURCE_TOKEN"; exit 1; }
+          # 101 commit: bước quét bí mật quét 100 commit gần nhất.
+          if ! git clone --quiet --depth 101 --branch main "https://x-access-token:${TOKEN}@github.com/${REPO}.git" erp >/dev/null 2>&1; then
+            echo "::error::Không tải được mã ERP (khoá hết hạn hoặc sai quyền)"; exit 1
+          fi
+          git -C erp remote set-url origin "https://github.com/${REPO}.git"
+          echo "Đã lấy mã, commit $(git -C erp rev-parse --short=8 HEAD)"
+
+      - name: Kiểm (đầu ra vào tệp, log chỉ in số đếm)
+        id: kiem
+        run: |
+          set -u
+          L="$RUNNER_TEMP/log"; mkdir -p "$L"; cd erp
+          KQ="$L/ket-qua.txt"; : > "$KQ"
+          chay() { # chay <tên> <lệnh...>: ghi log vào tệp, lưu mã thoát + thời gian
+            local ten=$1; shift; local t0; t0=$(date +%s)
+            "$@" > "$L/$ten.log" 2>&1; local m=$?
+            echo "$ten $m $(( $(date +%s) - t0 ))" >> "$KQ"
+          }
+          chay quet-bi-mat node scripts/security/quet-bi-mat.mjs --so-commit 100
+          npm audit --omit=dev --json > "$L/npm-audit.json" 2>/dev/null; true
+          chay npm-ci npm ci --no-audit --no-fund
+          chay nut-bam node scripts/quet-nut-bam.cjs --check
+          chay lint npx next lint
+          chay test npx vitest run --coverage --testTimeout=20000 \
+            --reporter=default --reporter=json --outputFile.json="$L/vitest.json"
+          chay tsc env NODE_OPTIONS=--max-old-space-size=6144 npx tsc --noEmit
+          node - "$L" <<'JS' | tee -a "$GITHUB_STEP_SUMMARY"
+          const fs = require("fs"), L = process.argv[2];
+          const doc = (f) => { try { return fs.readFileSync(`${L}/${f}`, "utf8"); } catch { return ""; } };
+          const dem = (s, re) => (s.match(re) || []).length;
+          const kq = Object.fromEntries(doc("ket-qua.txt").trim().split("\n").filter(Boolean)
+            .map((d) => { const [t, m, g] = d.split(" "); return [t, { ma: +m, giay: +g }]; }));
+          let vt = {}; try { vt = JSON.parse(doc("vitest.json")); } catch {}
+          let au = {}; try { au = JSON.parse(doc("npm-audit.json")).metadata?.vulnerabilities || {}; } catch {}
+          const chiTiet = {
+            "quet-bi-mat": kq["quet-bi-mat"]?.ma === 0 ? "sạch" : "CÓ PHÁT HIỆN hoặc không quét được",
+            "npm-ci": "",
+            "nut-bam": kq["nut-bam"]?.ma === 0 ? "không tệ hơn mốc" : "tệ hơn mốc",
+            lint: `${dem(doc("lint.log"), / Error: /g)} lỗi, ${dem(doc("lint.log"), / Warning: /g)} cảnh báo`,
+            test: vt.numTotalTests != null
+              ? `${vt.numFailedTests} test đỏ / ${vt.numTotalTests} (${vt.numFailedTestSuites} tệp đỏ / ${vt.numTotalTestSuites})`
+              : "không đọc được kết quả",
+            tsc: `${dem(doc("tsc.log"), /error TS\d+/g)} lỗi kiểu`,
+          };
+          const dong = ["| Bước | Kết quả | Chi tiết | Giây |", "|---|---|---|---|"];
+          for (const [t, c] of Object.entries(chiTiet)) {
+            const k = kq[t]; dong.push(`| ${t} | ${!k ? "–" : k.ma === 0 ? "✅" : "❌"} | ${c} | ${k?.giay ?? ""} |`);
+          }
+          dong.push(`| npm audit (chỉ báo) | | nghiêm trọng ${au.critical ?? "?"}, cao ${au.high ?? "?"}, vừa ${au.moderate ?? "?"} | |`);
+          console.log(dong.join("\n"));
+          const buocDo = Object.keys(chiTiet).filter((t) => kq[t] && kq[t].ma !== 0);
+          fs.writeFileSync(`${L}/buoc-do.txt`, buocDo.join(" "));
+          JS
+          echo "buoc_do=$(cat "$L/buoc-do.txt")" >> "$GITHUB_OUTPUT"
+
+      - name: Mã hoá log đầy đủ
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get install -y -qq age >/dev/null 2>&1 || { sudo apt-get update -qq >/dev/null 2>&1 && sudo apt-get install -y -qq age >/dev/null 2>&1; }
+          tar -czf - -C "$RUNNER_TEMP" log | age -r "$KHOA_CONG_KHAI" > "$RUNNER_TEMP/kiem-erp-log.tar.gz.age"
+          ls -l "$RUNNER_TEMP/kiem-erp-log.tar.gz.age" | awk '{print "log mã hoá:", $5, "byte"}'
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: kiem-erp-log
+          path: ${{ runner.temp }}/kiem-erp-log.tar.gz.age
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Kết luận
+        if: ${{ !cancelled() }}
+        env:
+          DO: ${{ steps.kiem.outputs.buoc_do }}
+        run: |
+          if [ -n "$DO" ]; then echo "::error::Bước đỏ: $DO (xem bảng tóm tắt; chi tiết trong log mã hoá)"; exit 1; fi
+          echo "Tất cả xanh"
