@@ -79,7 +79,7 @@ jobs:
           chay lint npx next lint
           chay test npx vitest run --coverage --testTimeout=20000 \
             --reporter=default --reporter=json --outputFile.json="$L/vitest.json"
-          chay tsc env NODE_OPTIONS=--max-old-space-size=6144 npx tsc --noEmit
+          chay tsc env NODE_OPTIONS=--max-old-space-size=12288 npx tsc --noEmit # 6144 hết heap (11/12), máy GitHub 16 GB
           node - "$L" <<'JS' | tee -a "$GITHUB_STEP_SUMMARY"
           const fs = require("fs"), L = process.argv[2];
           const doc = (f) => { try { return fs.readFileSync(`${L}/${f}`, "utf8"); } catch { return ""; } };
@@ -96,7 +96,7 @@ jobs:
             test: vt.numTotalTests != null
               ? `${vt.numFailedTests} test đỏ / ${vt.numTotalTests} (${vt.numFailedTestSuites} tệp đỏ / ${vt.numTotalTestSuites})`
               : "không đọc được kết quả",
-            tsc: `${dem(doc("tsc.log"), /error TS\d+/g)} lỗi kiểu`,
+            tsc: /out of memory|OOM/i.test(doc("tsc.log")) ? "HẾT BỘ NHỚ, chưa kiểm xong" : `${dem(doc("tsc.log"), /error TS\d+/g)} lỗi kiểu`,
           };
           const dong = ["| Bước | Kết quả | Chi tiết | Giây |", "|---|---|---|---|"];
           for (const [t, c] of Object.entries(chiTiet)) {
