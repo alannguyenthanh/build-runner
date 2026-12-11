@@ -1,0 +1,152 @@
+name: build-erp
+run-name: build-erp ${{ inputs.nhan }}
+
+# Build ShinBaby ERP trên máy GitHub (repo công khai = miễn phí, 4 nhân/16 GB) rồi để NUC kéo bản build về.
+# Thay cho NUC tự build (ăn ~5,4 GB RAM, ERP chậm ~20 phút mỗi lần) và cho chế độ "VPS build hộ" (11/12/2026, huỷ VPS).
+#
+# Ai gọi: NUC. Thấy main có commit mới thì gọi workflow_dispatch(sha, envhash, nhan), chờ lượt có run-name
+# "build-erp <nhan>" xong, tải 3 tệp đính kèm, giải mã bằng khoá age riêng của NUC, cài như bản build cũ
+# (cùng cấu trúc thư mục với nuc-build.sh của VPS), rồi đổi bản / quay về như hiện nay.
+#
+# ⚠️ REPO NÀY CÔNG KHAI: log và tệp đính kèm ai cũng xem/tải được.
+#   - Bản build có khoá mã hoá server action (từ env.build) nằm trong .next ⇒ mọi tệp đính kèm đều MÃ HOÁ age.
+#     erp-ban + erp-node-modules: chỉ khoá NUC giải được. erp-build-log: khoá NUC + khoá Mac.
+#   - Không dùng actions/checkout (in tiêu đề commit ra log). Đầu ra npm/next build ghi vào tệp, không in ra log.
+#
+# Secrets: ERP_SOURCE_REPO, ERP_SOURCE_TOKEN (chỉ đọc repo ERP), ERP_ENV_BUILD (nguyên văn env.build của NUC).
+# Variables (công khai): ERP_NUC_AGE_PUB (khoá công khai age của NUC). Khoá Mac ghi thẳng bên dưới.
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Commit ERP cần build (40 ký tự, phải nằm trên main)"
+        required: true
+      envhash:
+        description: "16 ký tự đầu sha256 của env.build trên NUC (sha256sum < env.build | cut -c1-16)"
+        required: true
+      nhan:
+        description: "Nhãn để NUC tìm lại đúng lượt (vd sha9-giờ)"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-erp-${{ inputs.sha }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      KHOA_MAC: age1vpm0squyk9d8pmg569vw7zu4a7ghd7shjvv6q286850e4ww7j42szhjkq8
+      KHOA_NUC: ${{ vars.ERP_NUC_AGE_PUB }}
+      TZ: Asia/Ho_Chi_Minh
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - name: Kiểm đầu vào
+        env:
+          SHA: ${{ inputs.sha }}
+          EH: ${{ inputs.envhash }}
+          ENV_BUILD: ${{ secrets.ERP_ENV_BUILD }}
+        run: |
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha không hợp lệ"; exit 1; }
+          [[ "$EH" =~ ^[0-9a-f]{16}$ ]] || { echo "::error::envhash không hợp lệ"; exit 1; }
+          [[ "$KHOA_NUC" =~ ^age1[0-9a-z]+$ ]] || { echo "::error::Thiếu biến ERP_NUC_AGE_PUB"; exit 1; }
+          grep -q '^NEXT_PUBLIC_SUPABASE_URL=' <<< "$ENV_BUILD" || { echo "::error::Thiếu secret ERP_ENV_BUILD"; exit 1; }
+          GH=$(printf '%s\n' "$ENV_BUILD" | sha256sum | cut -c1-16)
+          [ "$GH" = "$EH" ] || { echo "::error::env.build trên GitHub KHÁC NUC (GitHub $GH, NUC $EH) — cập nhật secret ERP_ENV_BUILD"; exit 1; }
+          sudo apt-get install -y -qq age zstd >/dev/null 2>&1 || { sudo apt-get update -qq >/dev/null 2>&1 && sudo apt-get install -y -qq age zstd >/dev/null 2>&1; }
+          echo "đầu vào hợp lệ, commit ${SHA:0:9}"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Lấy mã ERP (im lặng)
+        env:
+          REPO: ${{ secrets.ERP_SOURCE_REPO }}
+          TOKEN: ${{ secrets.ERP_SOURCE_TOKEN }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          W="$RUNNER_TEMP/erp"; mkdir -p "$W"; cd "$W"
+          git init -q . && git remote add origin "https://x-access-token:${TOKEN}@github.com/${REPO}.git"
+          git fetch -q --depth 300 origin main >/dev/null 2>&1 || { echo "::error::Không tải được mã ERP (khoá hết hạn hoặc sai quyền)"; exit 1; }
+          git merge-base --is-ancestor "$SHA" FETCH_HEAD 2>/dev/null || { echo "::error::Commit không nằm trong 300 commit gần nhất của main — không build"; exit 1; }
+          git -c advice.detachedHead=false checkout -q "$SHA" >/dev/null 2>&1
+          git remote remove origin
+          echo "đã lấy mã ${SHA:0:9}"
+
+      - name: npm ci → cổng npm audit → next build (đầu ra vào tệp)
+        id: build
+        env:
+          ENV_BUILD: ${{ secrets.ERP_ENV_BUILD }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          W="$RUNNER_TEMP/erp"; LOG="$RUNNER_TEMP/build.log"; cd "$W"; : > "$LOG"
+          ( umask 077; printf '%s\n' "$ENV_BUILD" > .env.production.local )
+          buoc() {
+            local ten=$1; shift; local t0; t0=$(date +%s)
+            echo "== $ten" >> "$LOG"
+            if "$@" >> "$LOG" 2>&1; then echo "✅ $ten ($(( $(date +%s) - t0 ))s)"
+            else echo "::error::LỖI ở bước: $ten (chi tiết trong erp-build-log, đã mã hoá)"; echo "buoc_loi=$ten" >> "$GITHUB_OUTPUT"; rm -f .env.production.local; exit 1; fi
+          }
+          buoc "npm ci" npm ci --no-audit --no-fund --loglevel=error
+          buoc "cổng npm audit" node scripts/security/audit-gate.mjs
+          export NODE_OPTIONS=--max-old-space-size=6144 NEXT_PUBLIC_BUILD_SHA="${SHA:0:9}"
+          buoc "next build" node node_modules/next/dist/bin/next build
+          [ -f .next/BUILD_ID ] || { echo "::error::build không ra BUILD_ID"; exit 1; }
+          rm -f .env.production.local; rm -rf .next/cache .git
+          echo "${{ inputs.envhash }}" > .env-build-hash
+          # Băm lockfile giống các workflow ERP (bỏ trường version): NUC so để biết có cần tải node_modules không.
+          node -e 'const l=require("./package-lock.json");delete l.version;if(l.packages&&l.packages[""])delete l.packages[""].version;process.stdout.write(require("crypto").createHash("sha256").update(JSON.stringify(l)).digest("hex"))' > .lock-hash
+          echo "BUILD_ID $(cat .next/BUILD_ID)"
+
+      - name: Đóng gói + mã hoá
+        if: ${{ !cancelled() }}
+        env:
+          SHA: ${{ inputs.sha }}
+        run: |
+          O="$RUNNER_TEMP/ra"; mkdir -p "$O"; W="$RUNNER_TEMP/erp"
+          rm -f "$W/.env.production.local"
+          # Log luôn đóng gói (kể cả khi build lỗi) cho NUC + Mac đọc được.
+          zstd -q -19 -c "$RUNNER_TEMP/build.log" | age -r "$KHOA_NUC" -r "$KHOA_MAC" > "$O/build-log.zst.age"
+          if [ -f "$W/.next/BUILD_ID" ]; then
+            tar -C "$W" --exclude=./node_modules -cf - . | zstd -q -T0 -10 | age -r "$KHOA_NUC" > "$O/erp-ban.tar.zst.age"
+            tar -C "$W" -cf - node_modules | zstd -q -T0 -10 | age -r "$KHOA_NUC" > "$O/erp-node-modules.tar.zst.age"
+            printf '{"sha":"%s","lock_hash":"%s","envhash":"%s","build_id":"%s"}\n' "$SHA" "$(cat "$W/.lock-hash")" \
+              "$(cat "$W/.env-build-hash")" "$(cat "$W/.next/BUILD_ID")" > "$O/thong-tin.json"
+            ( cd "$O" && sha256sum erp-ban.tar.zst.age erp-node-modules.tar.zst.age > SHA256SUMS )
+          fi
+          ls -l "$O" | awk 'NR>1{printf "%s %.1f MB\n", $9, $5/1048576}'
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: erp-build-log
+          path: ${{ runner.temp }}/ra/build-log.zst.age
+          retention-days: 7
+          compression-level: 0
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ success() }}
+        with:
+          name: erp-ban
+          path: |
+            ${{ runner.temp }}/ra/erp-ban.tar.zst.age
+            ${{ runner.temp }}/ra/thong-tin.json
+            ${{ runner.temp }}/ra/SHA256SUMS
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ success() }}
+        with:
+          name: erp-node-modules
+          path: ${{ runner.temp }}/ra/erp-node-modules.tar.zst.age
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
