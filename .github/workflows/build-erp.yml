@@ -38,6 +38,63 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # 24/12/2026 (bỏ máy Oracle): bộ test bảo mật + gác + quyền, trước đây chạy ở runner Oracle trong deploy.yml của repo ERP.
+  # Ở đó nó KHÔNG chặn được gì: NUC (shinbaby-cho-github.timer) thấy main đổi là build + đổi bản ngay, không chờ test.
+  # Nay chạy song song với build trong CÙNG lượt: đỏ ⇒ cả lượt "failure" ⇒ NUC (build_github, KL != success) không đổi bản.
+  # Sửa gấp mà bộ test hỏng vì lý do khác: đặt biến repo ERP_BO_KIEM_SHA = đúng sha 40 ký tự đó (chỉ bỏ kiểm cho commit ấy).
+  kiem:
+    if: ${{ vars.ERP_BO_KIEM_SHA != inputs.sha }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      KHOA_MAC: age1vpm0squyk9d8pmg569vw7zu4a7ghd7shjvv6q286850e4ww7j42szhjkq8
+      TZ: Asia/Ho_Chi_Minh
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Lấy mã ERP (im lặng)
+        env:
+          REPO: ${{ secrets.ERP_SOURCE_REPO }}
+          TOKEN: ${{ secrets.ERP_SOURCE_TOKEN }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha không hợp lệ"; exit 1; }
+          mkdir erp && cd erp && git init -q . && git remote add origin "https://x-access-token:${TOKEN}@github.com/${REPO}.git"
+          git fetch -q --depth 300 origin main >/dev/null 2>&1 || { echo "::error::Không tải được mã ERP (khoá hết hạn hoặc sai quyền)"; exit 1; }
+          git merge-base --is-ancestor "$SHA" FETCH_HEAD 2>/dev/null || { echo "::error::Commit không nằm trong 300 commit gần nhất của main"; exit 1; }
+          git -c advice.detachedHead=false checkout -q "$SHA" >/dev/null 2>&1
+          git remote remove origin
+          echo "đã lấy mã ${SHA:0:9}"
+
+      - name: Test bảo mật + gác + quyền (log chỉ in số đếm)
+        run: |
+          set +e
+          L="$RUNNER_TEMP/log"; mkdir -p "$L"; cd erp
+          npm ci --no-audit --no-fund --loglevel=error > "$L/npm-ci.log" 2>&1 || { echo "::error::npm ci lỗi (chi tiết trong erp-kiem-log, đã mã hoá)"; exit 1; }
+          # --reporter ghi rõ + bỏ GITHUB_STEP_SUMMARY: vitest không được tự in tên test ra trang tóm tắt công khai.
+          env -u GITHUB_STEP_SUMMARY node node_modules/vitest/vitest.mjs run __tests__/security __tests__/guards __tests__/permissions \
+            --testTimeout=20000 --reporter=default --reporter=json --outputFile.json="$L/vitest.json" > "$L/test.log" 2>&1
+          M=$?
+          node -e 'let v={};try{v=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))}catch{};console.log(`test: ${v.numFailedTests??"?"} đỏ / ${v.numTotalTests??"?"} (${v.numFailedTestSuites??"?"} nhóm đỏ)`);process.exit(v.numTotalTests>0?0:1)' "$L/vitest.json"
+          CO=$?
+          [ $M = 0 ] && [ $CO = 0 ] || { echo "::error::Test bảo mật/gác/quyền ĐỎ — NUC sẽ không lên bản này (chi tiết trong erp-kiem-log, đã mã hoá)"; exit 1; }
+
+      - name: Mã hoá log khi đỏ
+        if: ${{ failure() }}
+        run: |
+          sudo apt-get install -y -qq age >/dev/null 2>&1 || { sudo apt-get update -qq >/dev/null 2>&1 && sudo apt-get install -y -qq age >/dev/null 2>&1; }
+          mkdir -p "$RUNNER_TEMP/log"; tar -czf - -C "$RUNNER_TEMP" log | age -r "$KHOA_MAC" > "$RUNNER_TEMP/erp-kiem-log.tar.gz.age"
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ failure() }}
+        with:
+          name: erp-kiem-log
+          path: ${{ runner.temp }}/erp-kiem-log.tar.gz.age
+          retention-days: 7
+          compression-level: 0
+
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 45
