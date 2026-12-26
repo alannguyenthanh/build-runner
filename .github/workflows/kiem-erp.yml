@@ -83,7 +83,7 @@ jobs:
           npm audit --omit=dev --json > "$L/npm-audit.json" 2>/dev/null; true
           chay npm-ci npm ci --no-audit --no-fund
           chay nut-bam node scripts/quet-nut-bam.cjs --check
-          chay lint npx next lint
+          chay lint npm run --silent lint # Next 16 bỏ lệnh "next lint" (26/12/2026); dùng lệnh lint khai trong package.json
           chay test npx vitest run --coverage --testTimeout=20000 \
             --reporter=default --reporter=json --outputFile.json="$L/vitest.json"
           chay tsc env NODE_OPTIONS=--max-old-space-size=12288 npx tsc --noEmit # 6144 hết heap (11/12), máy GitHub 16 GB
@@ -95,11 +95,14 @@ jobs:
             .map((d) => { const [t, m, g] = d.split(" "); return [t, { ma: +m, giay: +g }]; }));
           let vt = {}; try { vt = JSON.parse(doc("vitest.json")); } catch {}
           let au = {}; try { au = JSON.parse(doc("npm-audit.json")).metadata?.vulnerabilities || {}; } catch {}
+          // Lệnh lint hỏng mà không đếm được lỗi nào thì phải nói ra, không ghi "0 lỗi" (22–26/12/2026 bị che 5 đêm).
+          const loiLint = dem(doc("lint.log"), /^\s+\d+:\d+\s+error\s/gm), cbLint = dem(doc("lint.log"), /^\s+\d+:\d+\s+warning\s/gm);
+          const lintDem = kq.lint?.ma && !loiLint ? "LỆNH LINT KHÔNG CHẠY ĐƯỢC" : `${loiLint} lỗi, ${cbLint} cảnh báo`;
           const chiTiet = {
             "quet-bi-mat": kq["quet-bi-mat"]?.ma === 0 ? "sạch" : "CÓ PHÁT HIỆN hoặc không quét được",
             "npm-ci": "",
             "nut-bam": kq["nut-bam"]?.ma === 0 ? "không tệ hơn mốc" : "tệ hơn mốc",
-            lint: `${dem(doc("lint.log"), / Error: /g)} lỗi, ${dem(doc("lint.log"), / Warning: /g)} cảnh báo`,
+            lint: lintDem,
             test: vt.numTotalTests != null
               ? `${vt.numFailedTests} test đỏ / ${vt.numTotalTests} (${vt.numFailedTestSuites} tệp đỏ / ${vt.numTotalTestSuites})`
               : "không đọc được kết quả",
